@@ -4,6 +4,11 @@ SevaSetu is a smart NGO coordination platform designed to connect volunteers wit
 
 ---
 
+## 🌐 Live Demo
+👉 https://sevasetu-gray.vercel.app/
+
+---
+
 ## 🌍 Problem
 During crises, there is no centralized system to efficiently manage and assign volunteers to critical needs, leading to delays and poor coordination.
 
@@ -19,18 +24,17 @@ SevaSetu provides:
 ---
 
 ## ✨ Features
-- 📊 Dashboard analytics
-- 🗺️ Interactive map visualization
-- 📂 CSV data upload
-- 👥 Volunteer management
-- 🤖 AI Auto-Assign system
+- 📊 Dashboard analytics  
+- 🗺️ Interactive map visualization  
+- 📂 CSV data upload  
+- 👥 Volunteer management  
+- 🤖 AI Auto-Assign system  
 
 ---
 
 ## 🛠️ Tech Stack
-- Frontend: HTML, CSS, JavaScript
-- Backend: (Add if you used one)
-- Maps: Leaflet.js
+- Frontend: HTML, CSS, JavaScript  
+- Maps: Leaflet.js  
 
 ---
 
@@ -39,5 +43,26 @@ SevaSetu provides:
 ```bash
 git clone https://github.com/tejaskanade15/sevasetu.git
 cd sevasetu
-npm install
-npm start
+npx serve .
+```
+
+---
+
+
+## 🎯 Impact
+- Faster disaster response  
+- Better resource allocation  
+- Improved NGO coordination  
+
+---
+
+## 🔮 Future Scope
+- Real-time updates  
+- Mobile application  
+- AI-based prediction  
+- Government & NGO integration  
+
+---
+
+## 👨‍💻 Author
+Tejas Kanade
