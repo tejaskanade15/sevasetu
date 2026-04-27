@@ -3,7 +3,7 @@
    ═══════════════════════════════════════════════════════ */
 
 // ─── State ───
-
+const GEMINI_API_KEY = "YOUR_KEY";
 const supabase = window.supabase.createClient(
   "https://uifqfenpoveiyflvncfh.supabase.co",
   "sb_publishable_s3U3c-sGdp3pFFOHPdmnVg__qQ9lYWW"
@@ -43,77 +43,107 @@ async function assignVolunteers() {
     return;
   }
 
-  showToast('🤖 AI Engine: Analyzing geospatial data and skill matching...', 'info');
+  const openNeeds = needs.filter(n => !n.status || n.status === 'Open');
+  if (openNeeds.length === 0) {
+    showToast('🤖 AI: All tasks are already assigned.', 'info');
+    return;
+  }
 
-  const updates = [];
+  showToast('🤖 Gemini AI: Discovering working models...', 'info');
 
-  needs.forEach(need => {
-    // Only assign if currently Open
-    if (need.status && need.status !== 'Open') return;
+  try {
+    const listRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${GEMINI_API_KEY}`);
+    const listData = await listRes.json();
+    if (!listRes.ok) throw new Error(listData.error?.message || 'Could not list models');
 
-    let best = null;
-    let bestScore = -Infinity;
+    const availableModels = (listData.models || []).filter(m => m.supportedGenerationMethods.includes('generateContent'));
 
-    volunteers.forEach(vol => {
-      if (!vol.latitude || !vol.longitude) return;
-
-      // Distance
-      const dist = getDistance(
-        Number(need.latitude),
-        Number(need.longitude),
-        Number(vol.latitude),
-        Number(vol.longitude)
-      );
-
-      // Skill match
-      const needCategory = (need.category || "").toLowerCase();
-      const volSkillsList = typeof vol.skills === 'string' ? vol.skills.split(',') : (vol.skills || []);
-      const volSkills = volSkillsList.map(s => s.trim().toLowerCase());
-
-      let skillScore = 0;
-      if (needCategory.includes("health") && volSkills.some(s => s.includes("medical") || s.includes("doctor"))) skillScore = 50;
-      else if (needCategory.includes("water") && volSkills.some(s => s.includes("logistics") || s.includes("driver"))) skillScore = 40;
-      else if (needCategory.includes("infrastructure") && volSkills.some(s => s.includes("rescue") || s.includes("engineer"))) skillScore = 40;
-      else if (needCategory.includes("food") && volSkills.some(s => s.includes("volunteer") || s.includes("delivery"))) skillScore = 30;
-
-      // Priority
-      const priority = Number(need.severity || 0) * 10;
-
-      // Final score
-      const score = priority + skillScore - (dist * 2);
-
-      if (score > bestScore) {
-        bestScore = score;
-        best = vol;
-      }
+    // Sort to prefer Flash models first (usually have higher free quota)
+    availableModels.sort((a, b) => {
+      const aScore = a.name.includes('flash') ? 2 : a.name.includes('pro') ? 1 : 0;
+      const bScore = b.name.includes('flash') ? 2 : b.name.includes('pro') ? 1 : 0;
+      return bScore - aScore;
     });
 
-    if (best) {
-      need.assignedTo = best.name;
-      need.status = "Assigned";
-      
-      // Add to database update queue
-      if (need.id) {
-        updates.push(supabase.from('needs').update({ 
-          assignedTo: best.name, 
-          status: 'Assigned' 
-        }).eq('id', need.id));
+    let success = false;
+    let lastError = '';
+
+    for (const model of availableModels) {
+      try {
+        console.log(`🤖 Attempting match with: ${model.name}`);
+
+        const needsSummary = openNeeds.map(n => ({ id: n.id, title: n.title, category: n.category, location: `${n.latitude},${n.longitude}` }));
+        const volunteersSummary = volunteers.map(v => ({ name: v.name, skills: v.skills, location: `${v.latitude},${v.longitude}` }));
+        const prompt = `Match volunteers to needs. Return ONLY a JSON array: [{"need_id": "...", "volunteer_name": "...", "reason": "..."}]. Data: ${JSON.stringify({ needs: needsSummary, volunteers: volunteersSummary })}`;
+
+        const response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/${model.name}:generateContent?key=${GEMINI_API_KEY}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+          }
+        );
+
+        const data = await response.json();
+        if (!response.ok) {
+          console.warn(`Model ${model.name} failed quota check. Trying next...`);
+          continue;
+        }
+
+        const rawText = data.candidates[0].content.parts[0].text;
+        const assignments = JSON.parse(rawText.replace(/```json|```/g, '').trim());
+
+        const updates = assignments.map(a => {
+          const need = needs.find(n => String(n.id) === String(a.need_id));
+          if (need) {
+            need.assignedTo = a.volunteer_name;
+            need.status = 'Assigned';
+            need.ai_reason = a.reason;
+            return supabase.from('needs').update({ assignedTo: a.volunteer_name, status: 'Assigned' }).eq('id', need.id);
+          }
+        }).filter(Boolean);
+
+        if (updates.length > 0) await Promise.all(updates);
+
+        showToast(`🤖 AI: Successfully matched using ${model.displayName || model.name}!`, 'success');
+        showAIResults(assignments);
+        renderDashboard(); renderMarkers(); updateStats(); renderLeaderboard();
+        success = true;
+        break;
+
+      } catch (err) {
+        lastError = err.message;
+        continue;
       }
     }
-  });
 
-  if (updates.length > 0) {
-    await Promise.all(updates);
-    showToast(`🤖 AI: Successfully matched ${updates.length} volunteers!`, 'success');
-    renderDashboard();
-    renderMarkers();
-    updateStats();
-    renderLeaderboard();
-  } else {
-    showToast('🤖 AI: All tasks are already assigned or no matches found.', 'info');
+    if (!success) {
+      throw new Error('None of your available AI models have enough quota. Please check your Google Cloud Billing or wait a few minutes.');
+    }
+
+  } catch (err) {
+    console.error('AI Error:', err);
+    showToast(`AI failed: ${err.message}`, 'error');
   }
 }
 
+// Show Gemini reasoning in your AI modal
+function showAIResults(assignments) {
+  const modal = document.querySelector('#ai-modal') || document.querySelector('.ai-modal');
+  if (!modal) return;
+
+  const content = assignments.map(a =>
+    `<div style="margin-bottom:12px">
+      <strong>${a.volunteer_name}</strong> → Need #${a.need_id}<br/>
+      <span style="color:#888;font-size:13px">💡 ${a.reason}</span>
+    </div>`
+  ).join('');
+
+  const body = modal.querySelector('.modal-body') || modal;
+  body.innerHTML = `<h3>🤖 Gemini AI Match Results</h3>${content}`;
+  modal.style.display = 'flex';
+}
 // ─── Init ───
 document.addEventListener('DOMContentLoaded', () => {
   loadNeedsFromDB()
@@ -131,10 +161,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const searchInput = $('#global-search');
   if (searchInput) {
-    searchInput.addEventListener('input', () => {
-      renderNeedsTable();
-      renderChart();
-    });
+    searchInput.addEventListener('input', renderDashboard);
   }
 
   renderVolunteers();
@@ -255,7 +282,10 @@ function createCircleIcon(color, pulse = false) {
 function renderMarkers() {
   if (!markersLayer) return;
   markersLayer.clearLayers();
-  needs.forEach(n => {
+
+  const filtered = getFilteredNeeds(); // Use filtered data for the map
+
+  filtered.forEach(n => {
     const lat = Number(n.latitude);
     const lng = Number(n.longitude);
     if (isNaN(lat) || isNaN(lng)) return;
@@ -313,6 +343,7 @@ function renderDashboard() {
   updateCategoryFilter();
   renderNeedsTable();
   renderChart();
+  renderMarkers(); // Keep map markers in sync with filters/search
 }
 
 function updateStats() {
@@ -336,19 +367,42 @@ function updateCategoryFilter() {
 }
 
 function getFilteredNeeds() {
-  const sev = $('#filter-severity').value;
-  const status = $('#filter-status').value;
-  const cat = $('#filter-category').value;
+  const sevFilter = $('#filter-severity').value.toLowerCase();
+  const statusFilter = $('#filter-status').value;
+  const catFilter = $('#filter-category').value;
   const search = ($('#global-search') ? $('#global-search').value.toLowerCase() : '');
-  
+
   return needs.filter(n => {
-    if (sev !== 'all' && (n.severity || '').toLowerCase() !== sev) return false;
-    if (status !== 'all' && (n.status || 'Open') !== status) return false;
-    if (cat !== 'all' && n.category !== cat) return false;
+    // 1. Severity Filter (Handles both "high" string and 1-5 number)
+    if (sevFilter !== 'all') {
+      const nSev = String(n.severity || '').toLowerCase();
+      const nNum = parseInt(n.severity);
+
+      let matchesSev = false;
+      if (sevFilter === 'high') matchesSev = (nSev === 'high' || nNum >= 4);
+      else if (sevFilter === 'medium') matchesSev = (nSev === 'medium' || (nNum >= 2 && nNum < 4));
+      else if (sevFilter === 'low') matchesSev = (nSev === 'low' || nNum < 2);
+
+      if (!matchesSev) return false;
+    }
+
+    // 2. Status Filter
+    if (statusFilter !== 'all') {
+      const nStatus = n.status || 'Open';
+      if (nStatus !== statusFilter) return false;
+    }
+
+    // 3. Category Filter
+    if (catFilter !== 'all') {
+      if (n.category !== catFilter) return false;
+    }
+
+    // 4. Search Filter
     if (search) {
       const text = `${n.title} ${n.category} ${n.assignedTo || ''}`.toLowerCase();
       if (!text.includes(search)) return false;
     }
+
     return true;
   });
 }
@@ -356,7 +410,7 @@ function getFilteredNeeds() {
 function renderChart() {
   const ctx = document.getElementById('categoryChart');
   if (!ctx) return;
-  
+
   const filtered = getFilteredNeeds();
   const counts = {};
   filtered.forEach(n => {
@@ -384,7 +438,7 @@ function renderChart() {
           'rgba(56, 189, 248, 0.8)',
           'rgba(167, 139, 250, 0.8)',
           'rgba(52, 211, 153, 0.8)',
-          'rgba(2fb4, 114, 128, 0.8)',
+          'rgba(244, 114, 128, 0.8)',
           'rgba(251, 191, 36, 0.8)'
         ] : ['rgba(255, 255, 255, 0.1)'],
         borderColor: 'rgba(15, 17, 26, 1)',
@@ -454,7 +508,7 @@ function renderNeedsTable() {
         </td>
       </tr>`;
   }).join('');
-  
+
   // Render Kanban
   if (typeof renderKanban === 'function') {
     renderKanban(filtered);
@@ -465,11 +519,11 @@ async function updateStatus(sel) {
   const idx = parseInt(sel.dataset.idx);
   needs[idx].status = sel.value;
   sel.className = 'status-select ' + sel.value.toLowerCase();
-  
+
   if (needs[idx].id) {
     await supabase.from('needs').update({ status: sel.value }).eq('id', needs[idx].id);
   }
-  
+
   saveNeeds();
   updateStats();
   renderMarkers();
@@ -479,7 +533,7 @@ async function updateStatus(sel) {
 async function deleteNeed(idx) {
   const need = needs[idx];
   needs.splice(idx, 1);
-  
+
   if (need.id) {
     await supabase.from('needs').delete().eq('id', need.id);
   }
@@ -491,9 +545,9 @@ async function deleteNeed(idx) {
 }
 
 function initFilters() {
-  $('#filter-severity').addEventListener('change', renderNeedsTable);
-  $('#filter-status').addEventListener('change', renderNeedsTable);
-  $('#filter-category').addEventListener('change', renderNeedsTable);
+  $('#filter-severity').addEventListener('change', renderDashboard);
+  $('#filter-status').addEventListener('change', renderDashboard);
+  $('#filter-category').addEventListener('change', renderDashboard);
 }
 
 /* ═══════════════════════════════════════
@@ -551,7 +605,7 @@ function processCSV(file) {
           showUploadStatus('Database error. Check console.', 'error');
           return;
         }
-        
+
         needs = [...needs, ...(data || rows)];
         assignVolunteers(); // Match volunteers to new needs
         saveNeeds();
@@ -594,7 +648,7 @@ function loadSampleData() {
       showToast('Error loading sample data', 'error');
       return;
     }
-    
+
     needs = [...needs, ...(data || sample)];
     saveNeeds();
     renderDashboard();
@@ -639,7 +693,7 @@ function initVolunteerForm() {
 
     volunteers.push(newVolunteer);
     saveVolunteers();
-    
+
     // Attempt auto-assign to open needs
     assignVolunteers();
 
@@ -696,7 +750,7 @@ async function deleteVolunteer(idx) {
   const vol = volunteers[idx];
   const name = vol.name;
   volunteers.splice(idx, 1);
-  
+
   if (vol.id) {
     await supabase.from('volunteers').delete().eq('id', vol.id);
   }
@@ -775,7 +829,7 @@ async function loadNeedsFromDB() {
     renderDashboard();
     renderMarkers();
     updateStats();
-    
+
     if (typeof renderLeaderboard === 'function') {
       renderLeaderboard();
     }
@@ -789,7 +843,7 @@ function initTheme() {
   const btn = $('#theme-toggle');
   const sun = btn.querySelector('.icon-sun');
   const moon = btn.querySelector('.icon-moon');
-  
+
   const savedTheme = localStorage.getItem('rl_theme') || 'dark';
   if (savedTheme === 'light') {
     document.documentElement.setAttribute('data-theme', 'light');
@@ -879,7 +933,7 @@ function renderKanban(filteredNeeds) {
 
     dropzone.appendChild(card);
   });
-  
+
   initKanbanDragDrop();
 }
 
@@ -913,7 +967,7 @@ function initKanbanDragDrop() {
       zone.appendChild(card);
       const newStatus = zone.closest('.kanban-col').dataset.status;
       const idx = card.dataset.idx;
-      
+
       // Update data
       if (needs[idx].status !== newStatus) {
         needs[idx].status = newStatus;
@@ -946,14 +1000,14 @@ function openAIModal(idx) {
   const need = needs[idx];
   const modal = $('#ai-modal');
   const textEl = modal.querySelector('.typing-text');
-  
+
   if (!need || !need.assignedTo) return;
-  
+
   modal.classList.remove('hidden');
   textEl.innerHTML = '';
-  
+
   const text = `Analyzing optimal allocation... \n\n🤖 MATCH FOUND: \n${need.assignedTo} was algorithmically selected for "${need.title}" because their registered skill profile aligns with the "${need.category}" category, and geospatial analysis indicates they are optimally positioned to respond quickly.`;
-  
+
   let i = 0;
   function typeWriter() {
     if (i < text.length) {
@@ -982,7 +1036,7 @@ function initHackathonFeatures() {
   if (btnDemo) btnDemo.addEventListener('click', toggleDemoMode);
   if (btnCommandCenter) btnCommandCenter.addEventListener('click', toggleCommandCenter);
   if (btnAiAssign) btnAiAssign.addEventListener('click', assignVolunteers);
-  
+
   renderLeaderboard();
 }
 
@@ -991,11 +1045,11 @@ function exportCSV() {
     showToast('No data to export', 'error');
     return;
   }
-  
+
   const csvRows = [];
   const headers = ['title', 'category', 'severity', 'status', 'people_affected', 'latitude', 'longitude', 'assignedTo'];
   csvRows.push(headers.join(','));
-  
+
   needs.forEach(n => {
     const row = headers.map(h => {
       let val = n[h] === undefined || n[h] === null ? '' : String(n[h]);
@@ -1008,12 +1062,12 @@ function exportCSV() {
     });
     csvRows.push(row.join(','));
   });
-  
+
   const blob = new Blob([csvRows.join('\n')], { type: 'text/csv' });
   const url = window.URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.setAttribute('href', url);
-  a.setAttribute('download', `sevasetu_export_${new Date().toISOString().slice(0,10)}.csv`);
+  a.setAttribute('download', `sevasetu_export_${new Date().toISOString().slice(0, 10)}.csv`);
   a.click();
   showToast('Report successfully downloaded', 'success');
 }
@@ -1028,7 +1082,7 @@ function toggleDemoMode() {
   } else {
     showToast('🟢 Live Network Simulation started!', 'success');
     $('#btn-demo-mode').style.background = 'rgba(16, 185, 129, 0.2)';
-    
+
     const messages = [
       "📍 Rajesh requested Medical Supplies in District 5.",
       "✅ System auto-assigned 2 tasks to nearest volunteers.",
@@ -1036,7 +1090,7 @@ function toggleDemoMode() {
       "👤 Priya just registered as a new Volunteer.",
       "📦 Food Distribution marked as Completed."
     ];
-    
+
     demoInterval = setInterval(() => {
       const msg = messages[Math.floor(Math.random() * messages.length)];
       showToast(msg, 'info');
@@ -1050,12 +1104,12 @@ function toggleCommandCenter() {
     showToast('Entered Command Center Mode', 'success');
     // Try to trigger fullscreen if browser allows
     if (document.documentElement.requestFullscreen) {
-      document.documentElement.requestFullscreen().catch(()=>{});
+      document.documentElement.requestFullscreen().catch(() => { });
     }
   } else {
     showToast('Exited Command Center', 'info');
     if (document.fullscreenElement && document.exitFullscreen) {
-      document.exitFullscreen().catch(()=>{});
+      document.exitFullscreen().catch(() => { });
     }
   }
   // Let layout adjust then re-center map
@@ -1068,31 +1122,31 @@ function toggleCommandCenter() {
 function renderLeaderboard() {
   const list = $('#leaderboard-list');
   if (!list) return;
-  
+
   // Calculate score based on assignments
   const scores = {};
   volunteers.forEach(v => {
     scores[v.name] = 0;
   });
-  
+
   needs.forEach(n => {
     if (n.assignedTo && scores[n.assignedTo] !== undefined) {
       scores[n.assignedTo] += (n.status === 'Completed' ? 5 : 2);
     }
   });
-  
+
   const sorted = Object.keys(scores).map(name => ({
     name,
     score: scores[name]
   })).sort((a, b) => b.score - a.score).slice(0, 3);
-  
+
   if (sorted.length === 0) {
     list.innerHTML = `<div style="font-size: 0.85rem; color: var(--text-muted);">No assigned volunteers yet.</div>`;
     return;
   }
-  
+
   const medals = ['🥇', '🥈', '🥉'];
-  
+
   list.innerHTML = sorted.map((v, i) => `
     <div class="leaderboard-item">
       <div class="leaderboard-item-left">
